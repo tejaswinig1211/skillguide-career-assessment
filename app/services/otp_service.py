@@ -185,6 +185,22 @@ def verify_user_otp(db_conn, email: str, entered_otp: str, secret_key: str = "")
     return True, "Email verified successfully! You may now sign in."
 
 
+def clear_pending_otp(db_conn, user_id: int) -> None:
+    """
+    Clears any un-transmitted OTP hash, expiry, and cooldown so failed email delivery
+    never leaves an active undelivered OTP or blocks immediate retry.
+    """
+    cur = db_conn.cursor()
+    cur.execute("""
+        UPDATE users
+        SET otp_hash = '',
+            otp_expires_at = '',
+            otp_resend_after = ''
+        WHERE id = ? AND email_verified = 0
+    """, (user_id,))
+    db_conn.commit()
+
+
 def get_otp_cooldown_remaining(db_conn, email: str) -> int:
     """
     Returns seconds remaining on the resend cooldown for the given email (0 if cooldown has passed).

@@ -8,13 +8,27 @@ SkillGuide Production-Ready Email Delivery Engine:
 """
 
 import os
+import html
+import json
+import socket
 import smtplib
 import logging
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, parseaddr
 from typing import Tuple, Dict, Any, List
 
 logger = logging.getLogger(__name__)
+
+# Email delivery status codes for strict distinction in UI and tests
+STATUS_SMTP_ACCEPTED = "smtp_accepted"
+STATUS_RESEND_ACCEPTED = "resend_accepted"
+STATUS_TEST_OUTBOX = "test_outbox"
+STATUS_NOT_CONFIGURED = "not_configured"
+STATUS_DELIVERY_FAILED = "delivery_failed"
+
+OTP_EMAIL_SUBJECT = "SkillGuide – Your Email Verification Code"
 
 # In-memory test outbox for unit testing and local development inspection
 _TEST_OUTBOX: List[Dict[str, Any]] = []
@@ -49,34 +63,36 @@ def generate_otp_email_content(recipient_name: str, otp: str) -> Tuple[str, str]
     """
     Generates plain-text and responsive HTML email templates for OTP verification.
     """
-    display_name = recipient_name.strip() or "Student"
+    display_name = (recipient_name or "").strip() or "Student"
+    safe_display_name = html.escape(display_name)
+    safe_otp = html.escape(str(otp).strip())
 
-    # Plaintext fallback
+    # Plaintext fallback matching SkillGuide specification
     plain_text = f"""Hello {display_name},
 
-Thank you for registering with SkillGuide — AI-Based Skill Assessment & Career Guidance System.
+Welcome to SkillGuide!
 
-Your 6-digit email verification code is:
+Your email verification code is:
 
 {otp}
 
-This verification code will expire in 5 minutes.
-For security reasons, never share this code with anyone.
+This code is valid for 5 minutes.
 
-If you did not register for a SkillGuide account, you can safely ignore this email.
+For your security, do not share this code with anyone.
 
-Best regards,
-The SkillGuide Academic Platform Team
-https://skillguide.edu
+If you did not request this verification, please ignore this email.
+
+Regards,
+SkillGuide Team
 """
 
-    # Responsive HTML template matching SkillGuide purple theme
+    # Responsive HTML template matching SkillGuide purple-and-blue theme
     html_content = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SkillGuide Email Verification</title>
+    <title>{OTP_EMAIL_SUBJECT}</title>
     <style>
         body {{
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
@@ -124,7 +140,7 @@ https://skillguide.edu
             font-size: 14px;
             line-height: 1.6;
             color: #475569;
-            margin-bottom: 28px;
+            margin-bottom: 24px;
         }}
         .otp-box {{
             background: linear-gradient(135deg, #f5f3ff 0%, #ede9fe 100%);
@@ -150,12 +166,18 @@ https://skillguide.edu
             margin-bottom: 6px;
         }}
         .warning {{
-            font-size: 12px;
-            color: #64748b;
+            font-size: 13px;
+            line-height: 1.5;
+            color: #475569;
             background-color: #f1f5f9;
-            padding: 12px 16px;
+            padding: 14px 16px;
             border-radius: 8px;
             margin-top: 24px;
+        }}
+        .signoff {{
+            margin-top: 24px;
+            font-size: 14px;
+            color: #334155;
         }}
         .footer {{
             background-color: #f8fafc;
@@ -171,26 +193,34 @@ https://skillguide.edu
     <div class="email-container">
         <div class="header">
             <h1>Skill<span style="color: #38bdf8;">Guide</span></h1>
-            <p>AI-Based Skill Assessment & Career Guidance System</p>
+            <p>AI-Based Skill Assessment &amp; Career Guidance System</p>
         </div>
         <div class="content">
-            <div class="greeting">Hello {display_name},</div>
+            <div class="greeting">Hello {safe_display_name},</div>
             <div class="instructions">
-                Thank you for creating an account on SkillGuide. To verify your email address and activate your student portfolio, please enter the following 6-digit verification code:
+                Welcome to SkillGuide!<br><br>
+                Your email verification code is:
             </div>
-            
+
             <div class="otp-box">
                 <div class="otp-label">Verification Code</div>
-                <div class="otp-code">{otp}</div>
+                <div class="otp-code">{safe_otp}</div>
             </div>
 
             <div class="warning">
-                <strong>Important:</strong> This verification code is valid for <strong>5 minutes</strong>. If you did not request this registration, please disregard this message.
+                <strong>This code is valid for 5 minutes.</strong><br>
+                For your security, do not share this code with anyone.<br>
+                If you did not request this verification, please ignore this email.
+            </div>
+
+            <div class="signoff">
+                Regards,<br>
+                <strong>SkillGuide Team</strong>
             </div>
         </div>
         <div class="footer">
-            &copy; 2026 SkillGuide Academic Platform &bull; Quality Education (SDG 4)<br>
-            Automated system message. Please do not reply to this email.
+            &copy; 2026 SkillGuide &bull; Quality Education (SDG 4)<br>
+            Automated verification message. Please do not reply to this email.
         </div>
     </div>
 </body>
@@ -199,69 +229,148 @@ https://skillguide.edu
     return plain_text, html_content
 
 
+def _scrub_secret_from_text(text: str, *secrets_to_mask: str) -> str:
+    """Ensures passwords, API keys, or OTP codes are never leaked in error strings or logs."""
+    cleaned = str(text or "")
+    for secret in secrets_to_mask:
+        if secret:
+            cleaned = cleaned.replace(secret, "***")
+    return cleaned
+
+
+def _resolve_smtp_from(raw_from: str, smtp_user: str, smtp_host: str) -> Tuple[str, str]:
+    """
+    Safely parses SMTP_FROM (handles both 'addr@domain' and 'Name <addr@domain>').
+    Ensures Gmail SMTP uses an authenticated Gmail sender rather than unverified placeholder domains.
+    """
+    display_name, addr = parseaddr((raw_from or "").strip())
+    smtp_user_clean = (smtp_user or "").strip()
+    is_gmail = (smtp_host or "").strip().lower() == "smtp.gmail.com"
+
+    if not addr:
+        addr = smtp_user_clean or "no-reply@skillguide.edu"
+
+    if is_gmail and smtp_user_clean:
+        # Never send from placeholder @skillguide.edu when authenticating as a Gmail user
+        if addr.lower().endswith("@skillguide.edu") or "@" not in addr:
+            addr = smtp_user_clean
+        elif addr.lower() != smtp_user_clean.lower():
+            logger.warning(
+                "SMTP_FROM (%s) does not match authenticated Gmail SMTP_USER (%s); using SMTP_USER as sender.",
+                mask_email(addr),
+                mask_email(smtp_user_clean),
+            )
+            addr = smtp_user_clean
+
+    return (display_name or "SkillGuide"), addr
+
+
 def send_otp_via_smtp(to_email: str, recipient_name: str, otp: str) -> Tuple[bool, str]:
     """
-    Sends verification email via configured SMTP server.
+    Sends verification email via configured SMTP server (e.g. smtp.gmail.com:587 STARTTLS).
+    Never logs or exposes SMTP credentials or OTP secrets.
     """
-    smtp_host = os.environ.get("SMTP_HOST")
+    smtp_host = (os.environ.get("SMTP_HOST") or "").strip()
     if not smtp_host:
         return False, "SMTP_HOST environment variable is not configured."
 
-    smtp_port = int(os.environ.get("SMTP_PORT", 587))
-    smtp_user = os.environ.get("SMTP_USER", "")
-    smtp_password = os.environ.get("SMTP_PASSWORD", "")
-    smtp_from = os.environ.get("SMTP_FROM") or os.environ.get("MAIL_DEFAULT_SENDER") or smtp_user or "no-reply@skillguide.edu"
-    use_tls = os.environ.get("SMTP_USE_TLS", "true").lower() in ("true", "1", "yes")
-    use_ssl = os.environ.get("SMTP_USE_SSL", "false").lower() in ("true", "1", "yes") or smtp_port == 465
+    try:
+        smtp_port = int(os.environ.get("SMTP_PORT", 587))
+    except (TypeError, ValueError):
+        return False, "SMTP_PORT environment variable must be a valid integer (e.g. 587)."
+
+    smtp_user = (os.environ.get("SMTP_USER") or "").strip()
+    smtp_password = os.environ.get("SMTP_PASSWORD") or ""
+    use_tls = (os.environ.get("SMTP_USE_TLS") or "true").strip().lower() in ("true", "1", "yes")
+    use_ssl = (os.environ.get("SMTP_USE_SSL") or "false").strip().lower() in ("true", "1", "yes") or smtp_port == 465
+
+    is_gmail = smtp_host.lower() == "smtp.gmail.com"
+    if is_gmail and (not smtp_user or not smtp_password.strip()):
+        return False, "Gmail SMTP requires both SMTP_USER and a valid Gmail App Password in SMTP_PASSWORD."
+    if (smtp_user and not smtp_password) or (smtp_password and not smtp_user):
+        return False, "SMTP credentials are incomplete: both SMTP_USER and SMTP_PASSWORD must be provided."
+
+    # Normalize Google App Password if copied with spaces (16 letters across 4 groups)
+    if is_gmail and " " in smtp_password and len(smtp_password.replace(" ", "")) == 16:
+        smtp_password = smtp_password.replace(" ", "")
+
+    raw_from = os.environ.get("SMTP_FROM") or os.environ.get("MAIL_DEFAULT_SENDER") or smtp_user or "no-reply@skillguide.edu"
+    from_name, from_addr = _resolve_smtp_from(raw_from, smtp_user, smtp_host)
 
     plain_text, html_content = generate_otp_email_content(recipient_name, otp)
 
     msg = EmailMessage()
-    msg["Subject"] = "SkillGuide Email Verification Code"
-    msg["From"] = formataddr(("SkillGuide Academic Platform", smtp_from))
+    msg["Subject"] = OTP_EMAIL_SUBJECT
+    msg["From"] = formataddr((from_name, from_addr))
     msg["To"] = to_email
     msg.set_content(plain_text)
     msg.add_alternative(html_content, subtype="html")
 
     try:
         if use_ssl:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server:
+                server.ehlo()
                 if smtp_user and smtp_password:
                     server.login(smtp_user, smtp_password)
-                server.send_message(msg)
+                refused = server.send_message(msg)
         else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                server.ehlo()
                 if use_tls:
                     server.starttls()
+                    server.ehlo()
                 if smtp_user and smtp_password:
                     server.login(smtp_user, smtp_password)
-                server.send_message(msg)
+                refused = server.send_message(msg)
 
-        logger.info("OTP verification email sent via SMTP to %s", mask_email(to_email))
-        return True, "Email dispatched via SMTP"
+        if refused:
+            logger.error("SMTP server refused recipient %s", mask_email(to_email))
+            return False, "SMTP server rejected the recipient email address. Please check the email address and try again."
+
+        logger.info("OTP verification email accepted by SMTP server (%s) for %s", smtp_host, mask_email(to_email))
+        return True, "Verification email accepted by SMTP server for delivery."
+    except smtplib.SMTPAuthenticationError:
+        logger.error("SMTP authentication failed for %s on %s:%s", mask_email(smtp_user), smtp_host, smtp_port)
+        return False, (
+            "SMTP authentication failed. Please verify SMTP_USER and ensure SMTP_PASSWORD is a valid "
+            "16-character Gmail App Password (with 2-Step Verification enabled)."
+        )
+    except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as e:
+        safe_err = _scrub_secret_from_text(str(e), smtp_password, otp)
+        logger.error("SMTP server rejected message for %s: %s", mask_email(to_email), safe_err)
+        return False, "Email server rejected the sender or recipient address. Please verify the recipient address and SMTP configuration."
+    except (smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected, TimeoutError, socket.timeout, OSError) as e:
+        safe_err = _scrub_secret_from_text(str(e), smtp_password, otp)
+        logger.error("SMTP connection failed to %s:%s for %s: %s", smtp_host, smtp_port, mask_email(to_email), safe_err)
+        return False, (
+            f"Could not connect to SMTP server {smtp_host}:{smtp_port}. "
+            "Check your network connection, SMTP_HOST, SMTP_PORT, and TLS settings."
+        )
+    except smtplib.SMTPException as e:
+        safe_err = _scrub_secret_from_text(str(e), smtp_password, otp)
+        logger.error("SMTP protocol error for %s: %s", mask_email(to_email), safe_err)
+        return False, f"SMTP delivery error: {safe_err}"
     except Exception as e:
-        logger.error("Failed to send OTP email via SMTP to %s: %s", mask_email(to_email), str(e))
-        return False, f"SMTP delivery failure: {str(e)}"
+        safe_err = _scrub_secret_from_text(str(e), smtp_password, otp)
+        logger.error("Unexpected SMTP delivery failure for %s: %s", mask_email(to_email), safe_err)
+        return False, f"Email delivery failure: {safe_err}"
 
 
 def send_otp_via_resend(to_email: str, recipient_name: str, otp: str) -> Tuple[bool, str]:
     """
-    Sends verification email via Resend API (https://resend.com).
+    Sends verification email via Resend REST API (https://resend.com).
     """
-    api_key = os.environ.get("RESEND_API_KEY")
+    api_key = (os.environ.get("RESEND_API_KEY") or "").strip()
     if not api_key:
         return False, "RESEND_API_KEY is not configured."
 
-    import urllib.request
-    import json
-
-    smtp_from = os.environ.get("SMTP_FROM") or "SkillGuide <onboarding@resend.dev>"
+    smtp_from = (os.environ.get("SMTP_FROM") or "").strip() or "SkillGuide <onboarding@resend.dev>"
     plain_text, html_content = generate_otp_email_content(recipient_name, otp)
 
     payload = {
         "from": smtp_from,
         "to": [to_email],
-        "subject": "SkillGuide Email Verification Code",
+        "subject": OTP_EMAIL_SUBJECT,
         "html": html_content,
         "text": plain_text
     }
@@ -278,48 +387,133 @@ def send_otp_via_resend(to_email: str, recipient_name: str, otp: str) -> Tuple[b
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             if resp.status in (200, 201):
-                logger.info("OTP verification email sent via Resend API to %s", mask_email(to_email))
-                return True, "Email dispatched via Resend API"
-            return False, f"Resend API returned status {resp.status}"
+                logger.info("OTP verification email accepted by Resend API for %s", mask_email(to_email))
+                return True, "Verification email accepted by Resend API for delivery."
+            return False, f"Resend API returned unexpected status {resp.status}."
+    except urllib.error.HTTPError as e:
+        err_msg = f"HTTP {e.code}"
+        try:
+            body = e.read().decode("utf-8")
+            parsed = json.loads(body)
+            if isinstance(parsed, dict) and parsed.get("message"):
+                err_msg = parsed["message"]
+        except Exception:
+            pass
+        safe_err = _scrub_secret_from_text(err_msg, api_key, otp)
+        logger.error("Resend API delivery error for %s: %s", mask_email(to_email), safe_err)
+        return False, f"Resend API delivery error: {safe_err}"
     except Exception as e:
-        logger.error("Failed to send OTP email via Resend to %s: %s", mask_email(to_email), str(e))
-        return False, f"Resend API failure: {str(e)}"
+        safe_err = _scrub_secret_from_text(str(e), api_key, otp)
+        logger.error("Failed to send OTP email via Resend to %s: %s", mask_email(to_email), safe_err)
+        return False, f"Resend API failure: {safe_err}"
 
 
-def send_verification_email(to_email: str, recipient_name: str, otp: str, force_test_outbox: bool = False) -> Tuple[bool, str]:
+def _is_test_outbox_mode(force_test_outbox: bool = False) -> bool:
+    """Returns True ONLY when explicitly running automated tests."""
+    if force_test_outbox:
+        return True
+    if os.environ.get("TESTING", "").strip().lower() in ("true", "1"):
+        return True
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    try:
+        from flask import has_app_context, current_app
+        if has_app_context() and bool(current_app.config.get("TESTING")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def send_verification_email_detailed(
+    to_email: str,
+    recipient_name: str,
+    otp: str,
+    force_test_outbox: bool = False
+) -> Dict[str, Any]:
     """
-    Master email dispatcher:
-    1. If `force_test_outbox` is True, or in unit testing, captures to in-memory `_TEST_OUTBOX`.
-    2. If `RESEND_API_KEY` is present, dispatches via Resend API.
-    3. If `SMTP_HOST` is present, dispatches via SMTP.
-    4. Otherwise falls back to the in-memory test outbox for offline development.
+    Master email dispatcher with explicit delivery status classification:
+    - STATUS_SMTP_ACCEPTED: Real SMTP server accepted the message.
+    - STATUS_RESEND_ACCEPTED: Resend API accepted the message.
+    - STATUS_TEST_OUTBOX: Automated test mode only (never triggered in production or unconfigured local runs).
+    - STATUS_NOT_CONFIGURED: No email provider configured or incomplete credentials.
+    - STATUS_DELIVERY_FAILED: Real provider attempted delivery and rejected or failed.
     """
-    # 1. Check if testing mode or forced outbox
-    is_testing = force_test_outbox or os.environ.get("TESTING", "").lower() in ("true", "1") or os.environ.get("PYTEST_CURRENT_TEST")
-    has_credentials = bool(os.environ.get("RESEND_API_KEY") or os.environ.get("SMTP_HOST"))
-
-    if is_testing or not has_credentials:
+    # 1. Automated test isolation only
+    if _is_test_outbox_mode(force_test_outbox):
         plain_text, html_content = generate_otp_email_content(recipient_name, otp)
         _TEST_OUTBOX.append({
             "to": to_email,
             "name": recipient_name,
-            "otp": otp,  # Recorded only in test outbox for test assertions
+            "otp": otp,  # Recorded only in test outbox for unit test assertions
+            "subject": OTP_EMAIL_SUBJECT,
             "plain_text": plain_text,
             "html": html_content
         })
-        logger.info("Verification email recorded in dev/test outbox for %s", mask_email(to_email))
-        return True, "Email queued in test outbox"
+        logger.info("Verification email recorded in unit-test outbox for %s", mask_email(to_email))
+        return {
+            "success": True,
+            "status": STATUS_TEST_OUTBOX,
+            "provider": "test_outbox",
+            "message": "Development test outbox captured code (not sent via live email)."
+        }
 
-    # 2. Try Resend API if configured
-    if os.environ.get("RESEND_API_KEY"):
+    smtp_host = (os.environ.get("SMTP_HOST") or "").strip()
+    resend_key = (os.environ.get("RESEND_API_KEY") or "").strip()
+    preferred_provider = (os.environ.get("EMAIL_PROVIDER") or "").strip().lower()
+
+    if not smtp_host and not resend_key:
+        err = (
+            "Email delivery provider is not configured. Configure SMTP_HOST, SMTP_USER, and SMTP_PASSWORD "
+            "(or RESEND_API_KEY) in environment variables."
+        )
+        logger.warning("Email delivery skipped for %s: %s", mask_email(to_email), err)
+        return {
+            "success": False,
+            "status": STATUS_NOT_CONFIGURED,
+            "provider": "none",
+            "message": err
+        }
+
+    # Choose provider (prefer SMTP when configured unless Resend explicitly preferred or only Resend is set)
+    use_resend_first = (preferred_provider == "resend" and resend_key) or (bool(resend_key) and not smtp_host)
+
+    if use_resend_first:
         success, msg = send_otp_via_resend(to_email, recipient_name, otp)
-        if success:
-            return True, msg
+        return {
+            "success": success,
+            "status": STATUS_RESEND_ACCEPTED if success else STATUS_DELIVERY_FAILED,
+            "provider": "resend",
+            "message": msg
+        }
 
-    # 3. Try SMTP if configured
-    if os.environ.get("SMTP_HOST"):
-        return send_otp_via_smtp(to_email, recipient_name, otp)
+    # Check Gmail/SMTP credential completeness before attempting network connection
+    smtp_user = (os.environ.get("SMTP_USER") or "").strip()
+    smtp_password = os.environ.get("SMTP_PASSWORD") or ""
+    if smtp_host.lower() == "smtp.gmail.com" and (not smtp_user or not smtp_password.strip()):
+        err = "Gmail SMTP is not fully configured: please set both SMTP_USER and your Gmail App Password (SMTP_PASSWORD)."
+        logger.warning("Gmail SMTP configuration incomplete for %s", mask_email(to_email))
+        return {
+            "success": False,
+            "status": STATUS_NOT_CONFIGURED,
+            "provider": "smtp",
+            "message": err
+        }
 
-    return False, "No email delivery provider is configured (set SMTP_HOST or RESEND_API_KEY in environment variables)."
+    success, msg = send_otp_via_smtp(to_email, recipient_name, otp)
+    return {
+        "success": success,
+        "status": STATUS_SMTP_ACCEPTED if success else STATUS_DELIVERY_FAILED,
+        "provider": "smtp",
+        "message": msg
+    }
+
+
+def send_verification_email(to_email: str, recipient_name: str, otp: str, force_test_outbox: bool = False) -> Tuple[bool, str]:
+    """
+    Backward-compatible tuple wrapper returning (success, status_message).
+    """
+    result = send_verification_email_detailed(to_email, recipient_name, otp, force_test_outbox=force_test_outbox)
+    return bool(result["success"]), str(result["message"])

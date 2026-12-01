@@ -3,6 +3,41 @@ import tempfile
 
 BASE_DIR = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 
+
+def load_dotenv_file(dotenv_path=None):
+    """
+    Loads key=value pairs from .env into os.environ without external dependencies.
+    Preserves already-set non-empty environment variables (e.g., Vercel or shell overrides).
+    Never prints or logs secret values.
+    """
+    target = dotenv_path or os.path.join(BASE_DIR, ".env")
+    if not os.path.isfile(target):
+        return
+    try:
+        with open(target, "r", encoding="utf-8-sig") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if len(value) >= 2 and (
+                    (value[0] == '"' and value[-1] == '"')
+                    or (value[0] == "'" and value[-1] == "'")
+                ):
+                    value = value[1:-1]
+                if key and not os.environ.get(key):
+                    os.environ[key] = value
+    except OSError:
+        pass
+
+
+load_dotenv_file()
+
+
 class Config:
     BASE_DIR = BASE_DIR
 

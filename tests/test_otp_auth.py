@@ -1,9 +1,13 @@
+from unittest.mock import patch, MagicMock
+import smtplib
+import socket
 import unittest
 import os
 import tempfile
 import time
 from datetime import datetime, timedelta
 from app import create_app
+from app.config import load_dotenv_file
 from app.db import init_db, get_direct_db
 from app.services.otp_service import (
     generate_secure_otp,
@@ -15,7 +19,18 @@ from app.services.otp_service import (
     OTP_VALIDITY_SECONDS,
     MAX_OTP_ATTEMPTS
 )
-from app.services.email_service import get_test_outbox, clear_test_outbox, send_verification_email
+from app.services.email_service import (
+    get_test_outbox,
+    clear_test_outbox,
+    send_verification_email,
+    send_verification_email_detailed,
+    send_otp_via_smtp,
+    STATUS_SMTP_ACCEPTED,
+    STATUS_TEST_OUTBOX,
+    STATUS_NOT_CONFIGURED,
+    STATUS_DELIVERY_FAILED,
+    OTP_EMAIL_SUBJECT,
+)
 
 
 class OTPAuthenticationTestCase(unittest.TestCase):
@@ -384,6 +399,292 @@ class OTPAuthenticationTestCase(unittest.TestCase):
 
         self.assertEqual(res_cross.status_code, 400)
         self.assertIn(b"Invalid verification code", res_cross.data)
+
+    # 14. Test SMTP Successful Submission (Gmail STARTTLS port 587)
+    def test_smtp_successful_submission(self):
+        clear_test_outbox()
+        fake_server = MagicMock()
+        fake_server.send_message.return_value = {}
+        smtp_cm = MagicMock()
+        smtp_cm.__enter__.return_value = fake_server
+        smtp_cm.__exit__.return_value = False
+
+        env_vars = {
+            "SMTP_HOST": "smtp.gmail.com",
+            "SMTP_PORT": "587",
+            "SMTP_USER": "sender.skillguide@gmail.com",
+            "SMTP_PASSWORD": "abcd efgh ijkl mnop",
+            "SMTP_FROM": "SkillGuide Support <no-reply@skillguide.edu>",
+            "SMTP_USE_TLS": "true",
+            "SMTP_USE_SSL": "false",
+            "RESEND_API_KEY": "",
+            "TESTING": "",
+            "PYTEST_CURRENT_TEST": "",
+        }
+        with patch.dict(os.environ, env_vars, clear=False):
+            with patch("app.services.email_service.smtplib.SMTP", return_value=smtp_cm) as smtp_cls:
+                result = send_verification_email_detailed(
+                    "student.inbox@gmail.com",
+                    "Riya Sharma",
+                    "482913",
+                    force_test_outbox=False,
+                )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["status"], STATUS_SMTP_ACCEPTED)
+        self.assertEqual(result["provider"], "smtp")
+        smtp_cls.assert_called_once_with("smtp.gmail.com", 587, timeout=15)
+        fake_server.starttls.assert_called_once()
+        # Spaces in 16-char Gmail App Password normalized cleanly before login
+        fake_server.login.assert_called_once_with("sender.skillguide@gmail.com", "abcdefghijklmnop")
+        fake_server.send_message.assert_called_once()
+
+        sent_msg = fake_server.send_message.call_args[0][0]
+        self.assertEqual(sent_msg["Subject"], OTP_EMAIL_SUBJECT)
+        self.assertEqual(sent_msg["To"], "student.inbox@gmail.com")
+        # Placeholder @skillguide.edu normalized to authenticated Gmail user
+        self.assertIn("sender.skillguide@gmail.com", sent_msg["From"])
+        self.assertNotIn("no-reply@skillguide.edu", sent_msg["From"])
+
+        plain_body = sent_msg.get_body(preferencelist=("plain",)).get_content()
+        html_body = sent_msg.get_body(preferencelist=("html",)).get_content()
+        self.assertIn("Hello Riya Sharma,", plain_body)
+        self.assertIn("482913", plain_body)
+        self.assertIn("valid for 5 minutes", plain_body)
+        self.assertIn("482913", html_body)
+        # Must NOT touch test outbox
+        self.assertEqual(len(get_test_outbox()), 0)
+
+    # 15. Test SMTP Authentication Failure
+    def test_smtp_authentication_failure(self):
+        fake_server = MagicMock()
+        fake_server.login.side_effect = smtplib.SMTPAuthenticationError(535, b"5.7.8 Username and Password not accepted")
+        smtp_cm = MagicMock()
+        smtp_cm.__enter__.return_value = fake_server
+        smtp_cm.__exit__.return_value = False
+
+        env_vars = {
+            "SMTP_HOST": "smtp.gmail.com",
+            "SMTP_PORT": "587",
+            "SMTP_USER": "sender@gmail.com",
+            "SMTP_PASSWORD": "wrong_app_password_secret",
+            "SMTP_FROM": "sender@gmail.com",
+            "SMTP_USE_TLS": "true",
+            "RESEND_API_KEY": "",
+            "TESTING": "",
+            "PYTEST_CURRENT_TEST": "",
+        }
+        with patch.dict(os.environ, env_vars, clear=False):
+            with patch("app.services.email_service.smtplib.SMTP", return_value=smtp_cm):
+                result = send_verification_email_detailed("student@gmail.com", "Student", "654321", force_test_outbox=False)
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], STATUS_DELIVERY_FAILED)
+        self.assertIn("authentication failed", result["message"].lower())
+        self.assertNotIn("wrong_app_password_secret", result["message"])
+        self.assertNotIn("654321", result["message"])
+
+    # 16. Test SMTP Connection Failure
+    def test_smtp_connection_failure(self):
+        env_vars = {
+            "SMTP_HOST": "smtp.gmail.com",
+            "SMTP_PORT": "587",
+            "SMTP_USER": "sender@gmail.com",
+            "SMTP_PASSWORD": "abcdefghijklmnop",
+            "SMTP_FROM": "sender@gmail.com",
+            "SMTP_USE_TLS": "true",
+            "RESEND_API_KEY": "",
+            "TESTING": "",
+            "PYTEST_CURRENT_TEST": "",
+        }
+        with patch.dict(os.environ, env_vars, clear=False):
+            with patch("app.services.email_service.smtplib.SMTP", side_effect=socket.timeout("timed out")):
+                result = send_verification_email_detailed("student@gmail.com", "Student", "112233", force_test_outbox=False)
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], STATUS_DELIVERY_FAILED)
+        self.assertIn("could not connect to smtp server", result["message"].lower())
+        self.assertNotIn("abcdefghijklmnop", result["message"])
+
+    # 17. Test Missing SMTP Configuration (Never Fakes Success or Uses Test Outbox)
+    def test_missing_smtp_configuration(self):
+        clear_test_outbox()
+        env_vars = {
+            "SMTP_HOST": "",
+            "SMTP_USER": "",
+            "SMTP_PASSWORD": "",
+            "RESEND_API_KEY": "",
+            "TESTING": "",
+            "PYTEST_CURRENT_TEST": "",
+        }
+        with patch.dict(os.environ, env_vars, clear=False):
+            result = send_verification_email_detailed("student@gmail.com", "Student", "123456", force_test_outbox=False)
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], STATUS_NOT_CONFIGURED)
+        self.assertIn("not configured", result["message"].lower())
+        self.assertEqual(len(get_test_outbox()), 0)
+
+    # 18. Test Recipient Rejection
+    def test_smtp_recipient_rejection(self):
+        fake_server = MagicMock()
+        fake_server.send_message.side_effect = smtplib.SMTPRecipientsRefused({"bad@invalid.tld": (550, b"5.1.1 User Unknown")})
+        smtp_cm = MagicMock()
+        smtp_cm.__enter__.return_value = fake_server
+        smtp_cm.__exit__.return_value = False
+
+        env_vars = {
+            "SMTP_HOST": "smtp.gmail.com",
+            "SMTP_PORT": "587",
+            "SMTP_USER": "sender@gmail.com",
+            "SMTP_PASSWORD": "abcdefghijklmnop",
+            "SMTP_FROM": "sender@gmail.com",
+            "SMTP_USE_TLS": "true",
+            "RESEND_API_KEY": "",
+            "TESTING": "",
+            "PYTEST_CURRENT_TEST": "",
+        }
+        with patch.dict(os.environ, env_vars, clear=False):
+            with patch("app.services.email_service.smtplib.SMTP", return_value=smtp_cm):
+                result = send_verification_email_detailed("bad@invalid.tld", "Student", "998877", force_test_outbox=False)
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], STATUS_DELIVERY_FAILED)
+        self.assertIn("rejected", result["message"].lower())
+        self.assertNotIn("abcdefghijklmnop", result["message"])
+        self.assertNotIn("998877", result["message"])
+
+    # 19. Test No False Success on Signup & Resend Failure (End-to-End Route Check)
+    def test_no_false_success_and_resend_delivery_failure(self):
+        clear_test_outbox()
+        # Use a Flask app instance with TESTING=False (real delivery path) and empty SMTP config
+        fd_non_test, db_non_test = tempfile.mkstemp(suffix=".db")
+        try:
+            non_test_app = create_app({
+                "TESTING": False,
+                "DATABASE": db_non_test,
+                "SECRET_KEY": "non-test-route-secret",
+            })
+            with non_test_app.app_context():
+                init_db(db_non_test)
+            client = non_test_app.test_client()
+
+            # Grab CSRF token from signup page
+            signup_page = client.get("/signup")
+            import re
+            m = re.search(r'name="csrf_token" value="([^"]+)"', signup_page.data.decode("utf-8"))
+            csrf_tok = m.group(1)
+
+            env_missing = {
+                "SMTP_HOST": "",
+                "SMTP_USER": "",
+                "SMTP_PASSWORD": "",
+                "RESEND_API_KEY": "",
+                "TESTING": "",
+                "PYTEST_CURRENT_TEST": "",
+            }
+            with patch.dict(os.environ, env_missing, clear=False):
+                res_signup = client.post("/signup", data={
+                    "csrf_token": csrf_tok,
+                    "name": "Real User",
+                    "email": "real.user@gmail.com",
+                    "password": "password123",
+                    "confirm_password": "password123",
+                }, follow_redirects=True)
+
+                self.assertEqual(res_signup.status_code, 200)
+                # Must NOT display false success
+                self.assertNotIn(b"verification code has been sent to", res_signup.data)
+                self.assertNotIn(b"submitted to", res_signup.data)
+                self.assertIn(b"not configured", res_signup.data.lower())
+                # Outbox must remain empty
+                self.assertEqual(len(get_test_outbox()), 0)
+
+                # Refresh CSRF token and test /resend-otp when SMTP fails authentication
+                m2 = re.search(r'name="csrf_token" value="([^"]+)"', res_signup.data.decode("utf-8"))
+                csrf_tok2 = m2.group(1)
+
+                fake_server = MagicMock()
+                fake_server.login.side_effect = smtplib.SMTPAuthenticationError(535, b"Bad credentials")
+                smtp_cm = MagicMock()
+                smtp_cm.__enter__.return_value = fake_server
+                smtp_cm.__exit__.return_value = False
+
+                env_bad_smtp = {
+                    "SMTP_HOST": "smtp.gmail.com",
+                    "SMTP_PORT": "587",
+                    "SMTP_USER": "sender@gmail.com",
+                    "SMTP_PASSWORD": "SECRET_TEST_APP_PASSWORD",
+                    "SMTP_FROM": "sender@gmail.com",
+                    "RESEND_API_KEY": "",
+                    "TESTING": "",
+                    "PYTEST_CURRENT_TEST": "",
+                }
+                with patch.dict(os.environ, env_bad_smtp, clear=False):
+                    with patch("app.services.email_service.smtplib.SMTP", return_value=smtp_cm):
+                        res_resend = client.post("/resend-otp", data={
+                            "csrf_token": csrf_tok2,
+                            "email": "real.user@gmail.com",
+                        }, follow_redirects=True)
+
+                self.assertEqual(res_resend.status_code, 502)
+                self.assertIn(b"smtp authentication failed", res_resend.data.lower())
+                self.assertNotIn(b"submitted to", res_resend.data)
+                self.assertNotIn(b"SECRET_TEST_APP_PASSWORD", res_resend.data)
+
+                # Verify failed resend cleared OTP & cooldown so retry isn't unfairly locked
+                conn = get_direct_db(db_non_test)
+                user = conn.execute(
+                    "SELECT email_verified, otp_hash, otp_resend_after FROM users WHERE email = 'real.user@gmail.com'"
+                ).fetchone()
+                self.assertEqual(user["email_verified"], 0)
+                self.assertEqual(user["otp_hash"], "")
+                self.assertEqual(user["otp_resend_after"], "")
+        finally:
+            os.close(fd_non_test)
+            if os.path.exists(db_non_test):
+                try:
+                    os.remove(db_non_test)
+                except PermissionError:
+                    pass
+
+    # 20. Test Development Test-Outbox Isolation & Dotenv Loader
+    def test_dev_outbox_isolation_and_dotenv_loader(self):
+        clear_test_outbox()
+        res_signup = self.client.post("/signup", data={
+            "name": "Dev Outbox User",
+            "email": "dev.outbox@gmail.com",
+            "password": "password123",
+            "confirm_password": "password123",
+        }, follow_redirects=True)
+
+        # In TESTING=True, UI explicitly labels test-outbox capture (not live inbox email)
+        self.assertEqual(res_signup.status_code, 200)
+        self.assertIn(b"test outbox", res_signup.data.lower())
+        self.assertNotIn(b"submitted to dev.outbox@gmail.com", res_signup.data.lower())
+        self.assertEqual(len(get_test_outbox()), 1)
+
+        # Verify load_dotenv_file parses quotes without overwriting non-empty env vars
+        fd_env, env_path = tempfile.mkstemp(suffix=".env")
+        try:
+            with os.fdopen(fd_env, "w", encoding="utf-8") as f:
+                f.write("# comment line\n")
+                f.write('TEST_DOTENV_KEY="value_from_file"\n')
+                f.write("export TEST_DOTENV_EXPORT='exported_val'\n")
+                f.write("TEST_DOTENV_EXISTING=from_file\n")
+
+            with patch.dict(os.environ, {"TEST_DOTENV_EXISTING": "keep_me"}, clear=False):
+                os.environ.pop("TEST_DOTENV_KEY", None)
+                os.environ.pop("TEST_DOTENV_EXPORT", None)
+                load_dotenv_file(env_path)
+                self.assertEqual(os.environ.get("TEST_DOTENV_KEY"), "value_from_file")
+                self.assertEqual(os.environ.get("TEST_DOTENV_EXPORT"), "exported_val")
+                self.assertEqual(os.environ.get("TEST_DOTENV_EXISTING"), "keep_me")
+        finally:
+            os.environ.pop("TEST_DOTENV_KEY", None)
+            os.environ.pop("TEST_DOTENV_EXPORT", None)
+            if os.path.exists(env_path):
+                os.remove(env_path)
 
 
 if __name__ == "__main__":

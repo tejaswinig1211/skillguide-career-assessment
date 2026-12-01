@@ -3,10 +3,51 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime
 from app.db import get_db
 from app.services.security import check_rate_limit, is_valid_email, get_or_create_csrf_token
-from app.services.otp_service import issue_user_otp, verify_user_otp, get_otp_cooldown_remaining
-from app.services.email_service import send_verification_email
+from app.services.otp_service import (
+    issue_user_otp,
+    verify_user_otp,
+    clear_pending_otp,
+    get_otp_cooldown_remaining,
+)
+from app.services.email_service import (
+    send_verification_email_detailed,
+    STATUS_SMTP_ACCEPTED,
+    STATUS_RESEND_ACCEPTED,
+    STATUS_TEST_OUTBOX,
+    STATUS_NOT_CONFIGURED,
+    STATUS_DELIVERY_FAILED,
+)
 
 auth_bp = Blueprint("auth", __name__)
+
+
+def _dispatch_otp_and_redirect(db, user_id: int, email: str, name: str, event: str = "initial"):
+    """
+    Generates an OTP and attempts real email delivery (or test outbox when TESTING=True).
+    If delivery fails, clears the undelivered OTP/cooldown and records the exact failure status
+    so the verification UI never displays a false success message.
+    """
+    secret_key = current_app.config.get("SECRET_KEY", "")
+    force_issue = event in ("initial", "resent")
+    otp, otp_err = issue_user_otp(db, user_id, email, secret_key=secret_key, force=force_issue)
+    session["pending_verification_email"] = email
+
+    if not otp:
+        session["otp_delivery_status"] = "cooldown"
+        session["otp_delivery_error"] = otp_err
+        params = {"email": email, event: "1", "delivery": "cooldown"}
+        return redirect(url_for("auth.verify_otp", **params))
+
+    delivery = send_verification_email_detailed(email, name, otp)
+    if not delivery["success"]:
+        clear_pending_otp(db, user_id)
+        session["otp_delivery_error"] = delivery["message"]
+    else:
+        session.pop("otp_delivery_error", None)
+
+    session["otp_delivery_status"] = delivery["status"]
+    params = {"email": email, event: "1", "delivery": delivery["status"]}
+    return redirect(url_for("auth.verify_otp", **params))
 
 
 @auth_bp.route("/login", methods=["GET", "POST"])
@@ -36,13 +77,7 @@ def login():
                 # Check email verification status
                 is_verified = bool(user["email_verified"]) if "email_verified" in user.keys() else True
                 if not is_verified:
-                    session["pending_verification_email"] = email
-                    # Trigger a fresh OTP if expired or not set
-                    secret_key = current_app.config.get("SECRET_KEY", "")
-                    otp, _ = issue_user_otp(db, user["id"], email, secret_key=secret_key, force=False)
-                    if otp:
-                        send_verification_email(email, user["name"], otp)
-                    return redirect(url_for("auth.verify_otp", email=email, unverified="1"))
+                    return _dispatch_otp_and_redirect(db, user["id"], email, user["name"], event="unverified")
 
                 session.clear()
                 session["user_id"] = user["id"]
@@ -113,12 +148,7 @@ def signup():
                     """, (name, generate_password_hash(password), course[:100], year[:50], existing["id"]))
                     db.commit()
 
-                    otp, otp_err = issue_user_otp(db, existing["id"], email, secret_key=secret_key, force=True)
-                    if otp:
-                        send_verification_email(email, name, otp)
-
-                    session["pending_verification_email"] = email
-                    return redirect(url_for("auth.verify_otp", email=email, resent="1"))
+                    return _dispatch_otp_and_redirect(db, existing["id"], email, name, event="resent")
             else:
                 # Fresh registration: create user with email_verified = 0
                 now_str = datetime.now().isoformat(timespec="seconds")
@@ -129,13 +159,7 @@ def signup():
                 db.commit()
                 new_user_id = cur.lastrowid
 
-                # Issue 6-digit OTP
-                otp, otp_err = issue_user_otp(db, new_user_id, email, secret_key=secret_key, force=True)
-                if otp:
-                    send_verification_email(email, name, otp)
-
-                session["pending_verification_email"] = email
-                return redirect(url_for("auth.verify_otp", email=email, initial="1"))
+                return _dispatch_otp_and_redirect(db, new_user_id, email, name, event="initial")
 
     return render_template("auth.html", mode="signup", error=error)
 
@@ -160,14 +184,36 @@ def verify_otp():
     if is_verified:
         return redirect(url_for("auth.login", verified_msg="Your email is already verified. Please sign in."))
 
+    delivery_status = session.pop("otp_delivery_status", None) or request.args.get("delivery", "")
+    delivery_error = session.pop("otp_delivery_error", None)
+
     error = None
+    warning_msg = None
+    info_msg = None
     message = None
-    if request.args.get("initial") == "1":
-        message = f"A 6-digit verification code has been sent to {email}. Enter it below to activate your account."
-    elif request.args.get("resent") == "1":
-        message = f"A fresh verification code has been sent to {email}."
+
+    if delivery_status == STATUS_NOT_CONFIGURED:
+        warning_msg = delivery_error or (
+            "Email delivery provider is not configured. Please configure SMTP settings before requesting an OTP."
+        )
+    elif delivery_status == STATUS_DELIVERY_FAILED:
+        error = delivery_error or "Verification email could not be delivered by the mail server. Please review SMTP settings or retry."
+    elif delivery_status == "cooldown":
+        warning_msg = f"Please verify your email address before signing in. {delivery_error or 'Please wait before requesting another code.'}"
+    elif delivery_status == STATUS_TEST_OUTBOX:
+        info_msg = (
+            "Development test-outbox mode: verification code was captured in the local test outbox "
+            "(not transmitted to a real email inbox)."
+        )
+    elif delivery_status in (STATUS_SMTP_ACCEPTED, STATUS_RESEND_ACCEPTED):
+        if request.args.get("unverified") == "1":
+            warning_msg = "Your account email is not verified yet."
+        if request.args.get("resent") == "1":
+            message = f"A fresh 6-digit verification code has been submitted to {email} via our mail server. Please check your inbox and spam folder."
+        else:
+            message = f"A 6-digit verification code has been submitted to {email} via our mail server. Please check your inbox and spam folder."
     elif request.args.get("unverified") == "1":
-        error = "Please verify your email address before signing in. A fresh code has been dispatched."
+        warning_msg = "Please verify your email address before signing in."
 
     cooldown_remaining = get_otp_cooldown_remaining(db, email)
 
@@ -180,6 +226,8 @@ def verify_otp():
                 email=email,
                 error=error,
                 message=None,
+                info_msg=None,
+                warning_msg=None,
                 cooldown_remaining=cooldown_remaining
             ), 429
 
@@ -194,6 +242,8 @@ def verify_otp():
 
         if success:
             session.pop("pending_verification_email", None)
+            session.pop("otp_delivery_error", None)
+            session.pop("otp_delivery_status", None)
             return redirect(url_for("auth.login", verified_msg="Email verified successfully! You may now sign in."))
         else:
             error = status_msg
@@ -203,6 +253,8 @@ def verify_otp():
                 email=email,
                 error=error,
                 message=None,
+                info_msg=None,
+                warning_msg=None,
                 cooldown_remaining=cooldown_remaining
             ), 400
 
@@ -211,6 +263,8 @@ def verify_otp():
         email=email,
         error=error,
         message=message,
+        info_msg=info_msg,
+        warning_msg=warning_msg,
         cooldown_remaining=cooldown_remaining
     )
 
@@ -232,6 +286,8 @@ def resend_otp():
             email=email,
             error=f"Too many resend requests. Please wait {retry_after} seconds and try again.",
             message=None,
+            info_msg=None,
+            warning_msg=None,
             cooldown_remaining=retry_after
         ), 429
 
@@ -254,18 +310,50 @@ def resend_otp():
             email=email,
             error=err,
             message=None,
+            info_msg=None,
+            warning_msg=None,
             cooldown_remaining=cooldown_remaining
         ), 429
 
-    # Dispatch email
-    send_verification_email(email, user["name"], otp)
+    # Dispatch email using strict status verification
+    delivery = send_verification_email_detailed(email, user["name"], otp)
+
+    if not delivery["success"]:
+        clear_pending_otp(db, user["id"])
+        is_unconfigured = delivery["status"] == STATUS_NOT_CONFIGURED
+        return render_template(
+            "verify_otp.html",
+            email=email,
+            error=None if is_unconfigured else delivery["message"],
+            warning_msg=delivery["message"] if is_unconfigured else None,
+            info_msg=None,
+            message=None,
+            cooldown_remaining=0
+        ), 503 if is_unconfigured else 502
+
     cooldown_remaining = get_otp_cooldown_remaining(db, email)
+
+    if delivery["status"] == STATUS_TEST_OUTBOX:
+        return render_template(
+            "verify_otp.html",
+            email=email,
+            error=None,
+            warning_msg=None,
+            info_msg=(
+                "Development test outbox: a fresh 6-digit verification code has been dispatched "
+                "to the local test outbox (not sent to a real inbox)."
+            ),
+            message=None,
+            cooldown_remaining=cooldown_remaining
+        )
 
     return render_template(
         "verify_otp.html",
         email=email,
         error=None,
-        message=f"A fresh 6-digit verification code has been dispatched to {email}.",
+        warning_msg=None,
+        info_msg=None,
+        message=f"A fresh 6-digit verification code has been submitted to {email} via our mail server. Please check your inbox and spam folder.",
         cooldown_remaining=cooldown_remaining
     )
 
