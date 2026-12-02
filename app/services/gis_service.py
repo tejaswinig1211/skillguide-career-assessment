@@ -109,6 +109,21 @@ VERIFIED_INSTITUTIONS = [
         "aliases": ["christ", "christ university"]
     },
     {
+        "id": "presidency_blr",
+        "name": "Presidency University",
+        "campus": "Itgalpura, Rajanakunte, Yelahanka",
+        "city": "Bengaluru",
+        "state": "Karnataka",
+        "lat": 13.1682,
+        "lng": 77.5354,
+        "aliases": [
+            "presidency",
+            "presidency university",
+            "presidency university bangalore",
+            "presidency university bengaluru"
+        ]
+    },
+    {
         "id": "nitk_mgl",
         "name": "National Institute of Technology Karnataka (NITK)",
         "campus": "Surathkal Campus",
@@ -455,9 +470,12 @@ def update_student_location(db_conn, user_id, institution="", city="", state="",
     - Enforces share modes: 'institution' (public campus marker), 'city' (city center),
       or 'none' (private/hidden from public map).
     """
-    institution = (institution or "").strip()[:150]
-    city = (city or "").strip()[:100]
-    state = (state or "").strip()[:100]
+    req_institution = (institution or "").strip()[:150]
+    req_city = (city or "").strip()[:100]
+    req_state = (state or "").strip()[:100]
+    institution = req_institution
+    city = req_city
+    state = req_state
     location_share_mode = location_share_mode if location_share_mode in ("institution", "city", "none") else "institution"
 
     cur = db_conn.cursor()
@@ -468,16 +486,26 @@ def update_student_location(db_conn, user_id, institution="", city="", state="",
     final_lng = None
 
     if existing_user:
-        if not institution and "institution" in existing_user.keys() and existing_user["institution"]:
-            institution = existing_user["institution"]
-        if not city and "city" in existing_user.keys() and existing_user["city"]:
-            city = existing_user["city"]
-        if not state and "state" in existing_user.keys() and existing_user["state"]:
-            state = existing_user["state"]
-        if lat is None and "latitude" in existing_user.keys() and existing_user["latitude"] is not None:
-            final_lat = existing_user["latitude"]
-        if lng is None and "longitude" in existing_user.keys() and existing_user["longitude"] is not None:
-            final_lng = existing_user["longitude"]
+        old_inst = (existing_user["institution"] or "").strip() if "institution" in existing_user.keys() else ""
+        old_city = (existing_user["city"] or "").strip() if "city" in existing_user.keys() else ""
+        old_state = (existing_user["state"] or "").strip() if "state" in existing_user.keys() else ""
+
+        if not institution and old_inst:
+            institution = old_inst
+        if not city and old_city:
+            city = old_city
+        if not state and old_state:
+            state = old_state
+
+        location_text_changed = (
+            (req_institution and req_institution != old_inst)
+            or (req_city and req_city != old_city)
+        )
+        if lat is None and lng is None and not location_text_changed:
+            if "latitude" in existing_user.keys() and existing_user["latitude"] is not None:
+                final_lat = existing_user["latitude"]
+            if "longitude" in existing_user.keys() and existing_user["longitude"] is not None:
+                final_lng = existing_user["longitude"]
 
     # Step 1: If raw coordinates provided, validate them
     if lat is not None and lng is not None:

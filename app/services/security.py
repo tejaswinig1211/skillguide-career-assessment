@@ -43,6 +43,7 @@ def validate_csrf_request() -> bool:
 
     provided = (
         request.headers.get("X-CSRF-Token")
+        or request.headers.get("X-CSRFToken")
         or request.form.get("csrf_token")
         or (request.get_json(silent=True) or {}).get("csrf_token")
         or ""
@@ -133,4 +134,6 @@ def apply_security_headers(response):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     if request.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    elif session.get("user_id") and response.mimetype == "text/html":
+        response.headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate, max-age=0"
     return response

@@ -32,6 +32,7 @@ async function apiFetch(url, options = {}) {
         if (token) headers['X-CSRF-Token'] = token;
     }
     opts.headers = headers;
+    opts.credentials = opts.credentials || 'same-origin';
     return fetch(url, opts);
 }
 

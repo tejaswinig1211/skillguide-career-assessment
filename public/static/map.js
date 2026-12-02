@@ -75,7 +75,10 @@ async function loadPeerMarkers() {
             availability: avail
         });
 
-        const res = await fetch(`/api/gis-markers?${queryParams.toString()}`);
+        const res = await fetch(`/api/gis-markers?${queryParams.toString()}`, {
+            credentials: 'same-origin',
+            cache: 'no-store'
+        });
         if (!res.ok) throw new Error(`HTTP error ${res.status}`);
         const data = await res.json();
 
@@ -290,20 +293,22 @@ async function handleLocationFormSubmit(event) {
     }
 
     try {
+        const useCoords = shareMode !== 'city';
         const payload = {
             institution: institution,
             city: city,
             state: state,
             location_share_mode: shareMode,
-            latitude: lat ? parseFloat(lat) : null,
-            longitude: lng ? parseFloat(lng) : null
+            latitude: (useCoords && lat) ? parseFloat(lat) : null,
+            longitude: (useCoords && lng) ? parseFloat(lng) : null
         };
 
         const res = await fetch('/api/update-location', {
             method: 'POST',
+            credentials: 'same-origin',
             headers: {
                 'Content-Type': 'application/json',
-                'X-CSRFToken': getCsrfToken()
+                'X-CSRF-Token': getCsrfToken()
             },
             body: JSON.stringify(payload)
         });
@@ -311,6 +316,13 @@ async function handleLocationFormSubmit(event) {
         const data = await res.json();
 
         if (res.ok && data.success) {
+            if (data.location) {
+                const loc = data.location;
+                const locDisplay = document.getElementById('myLocationDisplay');
+                if (locDisplay) {
+                    locDisplay.textContent = loc.institution ? `${loc.institution} • ${loc.city}` : `${loc.city}, ${loc.state}`;
+                }
+            }
             if (msgEl) {
                 msgEl.className = 'alert alert-success small py-2 px-3 mb-3';
                 msgEl.textContent = 'Location successfully updated!';
@@ -387,9 +399,10 @@ function executeBrowserGeolocation() {
             try {
                 const res = await fetch('/api/update-location', {
                     method: 'POST',
+                    credentials: 'same-origin',
                     headers: {
                         'Content-Type': 'application/json',
-                        'X-CSRFToken': getCsrfToken()
+                        'X-CSRF-Token': getCsrfToken()
                     },
                     body: JSON.stringify({
                         latitude: rawLat,

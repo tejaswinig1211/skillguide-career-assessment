@@ -14,7 +14,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 
     <!-- Core SkillGuide Custom Design System -->
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='20261202') }}">
 
     {% block head %}{% endblock %}
 </head>
@@ -282,9 +282,9 @@
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 
     <!-- Custom SkillGuide App Logic -->
-    <script src="{{ url_for('static', filename='app.js') }}"></script>
-    <script src="{{ url_for('static', filename='charts.js') }}"></script>
-    <script src="{{ url_for('static', filename='map.js') }}"></script>
+    <script src="{{ url_for('static', filename='app.js', v='20261202') }}"></script>
+    <script src="{{ url_for('static', filename='charts.js', v='20261202') }}"></script>
+    <script src="{{ url_for('static', filename='map.js', v='20261202') }}"></script>
 
     {% block scripts %}{% endblock %}
 </body>

@@ -346,6 +346,140 @@ class GISSKillMapTestCase(unittest.TestCase):
         for m in data_city["markers"]:
             self.assertEqual(m["city"], "Hyderabad")
 
+    # 13. Test Presidency University in Verified Institutions & Map Dropdown
+    def test_presidency_university_catalog_and_rendering(self):
+        pres = next((inst for inst in VERIFIED_INSTITUTIONS if "Presidency University" in inst["name"]), None)
+        self.assertIsNotNone(pres)
+        self.assertEqual(pres["city"], "Bengaluru")
+        self.assertEqual(pres["state"], "Karnataka")
+        self.assertAlmostEqual(pres["lat"], 13.1682, delta=0.01)
+        self.assertAlmostEqual(pres["lng"], 77.5354, delta=0.01)
+
+        lat, lng, inst, city, state = resolve_location_to_coords("Presidency University", "Bengaluru")
+        self.assertEqual(inst, "Presidency University")
+        self.assertEqual(city, "Bengaluru")
+        self.assertAlmostEqual(lat, 13.1682, delta=0.01)
+        self.assertAlmostEqual(lng, 77.5354, delta=0.01)
+
+        self.register_and_login_user("Presidency Student", "presidency@test.edu", "pass123")
+        page_res = self.client.get("/gis-map")
+        self.assertEqual(page_res.status_code, 200)
+        self.assertIn(b"Presidency University", page_res.data)
+        self.assertIn(b'meta name="csrf-token"', page_res.data)
+
+    # 14. Test Strict CSRF Protection on /api/update-location (Enforced Mode)
+    def test_gis_location_update_csrf_enforcement(self):
+        import re
+        fd_sec, db_sec = tempfile.mkstemp(suffix=".db")
+        try:
+            sec_app = create_app({
+                "TESTING": True,
+                "CSRF_ENFORCE_IN_TESTS": True,
+                "DATABASE": db_sec,
+                "SECRET_KEY": "strict-gis-csrf-secret-2026"
+            })
+            with sec_app.app_context():
+                init_db(db_sec)
+            sec_client = sec_app.test_client()
+
+            def extract_csrf(html_bytes):
+                html = html_bytes.decode("utf-8")
+                m = re.search(r'name="csrf_token"\s+value="([^"]+)"', html)
+                if m:
+                    return m.group(1)
+                m2 = re.search(r'name="csrf-token"\s+content="([^"]+)"', html)
+                return m2.group(1) if m2 else ""
+
+            # Fetch /signup to obtain valid session + CSRF token
+            tok = extract_csrf(sec_client.get("/signup").data)
+            self.assertTrue(tok)
+
+            # Register and verify student using CSRF token
+            sec_client.post("/signup", data={
+                "csrf_token": tok,
+                "name": "CSRF GIS Student",
+                "email": "csrf_gis@test.edu",
+                "course": "CSE",
+                "year": "3rd Year",
+                "password": "password123",
+                "confirm_password": "password123"
+            }, follow_redirects=True)
+            from app.services.email_service import get_test_outbox
+            otp = get_test_outbox()[-1]["otp"]
+            sec_client.post("/verify-otp", data={"csrf_token": tok, "email": "csrf_gis@test.edu", "otp": otp}, follow_redirects=True)
+
+            # Refresh CSRF from /login and sign in
+            tok = extract_csrf(sec_client.get("/login").data)
+            sec_client.post("/login", data={"csrf_token": tok, "email": "csrf_gis@test.edu", "password": "password123"}, follow_redirects=True)
+
+            # Visit /gis-map and verify fresh meta CSRF token + non-cacheable headers
+            gis_res = sec_client.get("/gis-map")
+            self.assertEqual(gis_res.status_code, 200)
+            self.assertIn("no-store", gis_res.headers.get("Cache-Control", ""))
+            gis_tok = extract_csrf(gis_res.data)
+            self.assertTrue(gis_tok)
+
+            # 1. Missing CSRF header must be rejected with 403
+            res_missing = sec_client.post("/api/update-location", json={
+                "institution": "Presidency University",
+                "city": "Bengaluru",
+                "state": "Karnataka",
+                "location_share_mode": "institution"
+            })
+            self.assertEqual(res_missing.status_code, 403)
+            self.assertIn("CSRF", res_missing.get_json()["error"])
+
+            # 2. Invalid CSRF header must be rejected with 403
+            res_invalid = sec_client.post(
+                "/api/update-location",
+                headers={"X-CSRF-Token": "forged-or-expired-token"},
+                json={"institution": "Presidency University", "city": "Bengaluru"}
+            )
+            self.assertEqual(res_invalid.status_code, 403)
+            self.assertIn("CSRF", res_invalid.get_json()["error"])
+
+            # 3. Valid X-CSRF-Token saves Presidency University cleanly
+            res_valid = sec_client.post(
+                "/api/update-location",
+                headers={"X-CSRF-Token": gis_tok},
+                json={
+                    "institution": "Presidency University",
+                    "city": "Bengaluru",
+                    "state": "Karnataka",
+                    "latitude": 13.1682,
+                    "longitude": 77.5354,
+                    "location_share_mode": "institution"
+                }
+            )
+            self.assertEqual(res_valid.status_code, 200)
+            loc_data = res_valid.get_json()["location"]
+            self.assertEqual(loc_data["institution"], "Presidency University")
+            self.assertAlmostEqual(loc_data["latitude"], 13.1682, delta=0.01)
+
+            # 4. Switching to manual city-level location in another city updates coords cleanly
+            res_city_mode = sec_client.post(
+                "/api/update-location",
+                headers={"X-CSRFToken": gis_tok},
+                json={
+                    "institution": "",
+                    "city": "Pune",
+                    "state": "Maharashtra",
+                    "location_share_mode": "city"
+                }
+            )
+            self.assertEqual(res_city_mode.status_code, 200)
+            pune_loc = res_city_mode.get_json()["location"]
+            self.assertEqual(pune_loc["city"], "Pune")
+            self.assertAlmostEqual(pune_loc["latitude"], VERIFIED_CITIES["Pune"]["lat"], delta=0.01)
+            self.assertAlmostEqual(pune_loc["longitude"], VERIFIED_CITIES["Pune"]["lng"], delta=0.01)
+        finally:
+            os.close(fd_sec)
+            if os.path.exists(db_sec):
+                try:
+                    os.remove(db_sec)
+                except PermissionError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
