@@ -1,4 +1,3 @@
-import sqlite3
 from datetime import datetime
 
 POINT_RULES = {
@@ -26,12 +25,13 @@ def award_skill_points(db_conn, user_id, action_key, reference_id="", reason="")
     ref = str(reference_id or action_key)
     awarded = 0
 
-    try:
-        cur.execute("""
-            INSERT INTO skill_point_transactions (user_id, action_key, reference_id, points, created_at)
-            VALUES (?, ?, ?, ?, ?)
-        """, (user_id, action_key, ref, pts, now_str))
+    cur.execute("""
+        INSERT INTO skill_point_transactions (user_id, action_key, reference_id, points, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, action_key, reference_id) DO NOTHING
+    """, (user_id, action_key, ref, pts, now_str))
 
+    if cur.rowcount == 1:
         cur.execute("""
             UPDATE users
             SET skill_points = COALESCE(skill_points, 0) + ?
@@ -39,9 +39,6 @@ def award_skill_points(db_conn, user_id, action_key, reference_id="", reason="")
         """, (pts, user_id))
         db_conn.commit()
         awarded = pts
-    except Exception:
-        # Duplicate action or integrity violation; do not award points repeatedly
-        pass
 
     cur.execute("SELECT skill_points FROM users WHERE id = ?", (user_id,))
     row = cur.fetchone()
@@ -132,12 +129,13 @@ def check_and_unlock_achievements(db_conn, user_id):
 
     unlocked_details = []
     for code in to_unlock:
-        try:
-            cur.execute("""
-                INSERT INTO user_achievements (user_id, achievement_code, unlocked_at)
-                VALUES (?, ?, ?)
-            """, (user_id, code, now_str))
+        cur.execute("""
+            INSERT INTO user_achievements (user_id, achievement_code, unlocked_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id, achievement_code) DO NOTHING
+        """, (user_id, code, now_str))
 
+        if cur.rowcount == 1:
             # Fetch achievement details
             cur.execute("SELECT points, title FROM achievements WHERE code = ?", (code,))
             row = cur.fetchone()
@@ -148,8 +146,6 @@ def check_and_unlock_achievements(db_conn, user_id):
                 "title": row["title"] if row else code,
                 "points": pts
             })
-        except Exception:
-            pass
 
     db_conn.commit()
     return unlocked_details

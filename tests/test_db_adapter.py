@@ -61,6 +61,25 @@ class TestDBAdapter(unittest.TestCase):
                 get_db()
             self.assertIn("DATABASE_URL", str(ctx.exception))
 
+    def test_postgres_cursor_preserves_rowcount_on_savepoint_insert(self):
+        from unittest.mock import MagicMock
+        from app.db import PostgresCursorWrapper
+
+        raw_cur = MagicMock()
+        # Simulate: SAVEPOINT -> INSERT RETURNING id (rowcount=1, fetchone=(42,)) -> RELEASE SAVEPOINT (overwrites raw rowcount to -1)
+        def side_effect(sql, params=None):
+            if "RELEASE SAVEPOINT" in sql:
+                raw_cur.rowcount = -1
+            elif "INSERT INTO" in sql:
+                raw_cur.rowcount = 1
+        raw_cur.execute.side_effect = side_effect
+        raw_cur.fetchone.return_value = (42,)
+
+        cur = PostgresCursorWrapper(raw_cur)
+        cur.execute("INSERT INTO skill_point_transactions (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING", (1,))
+        self.assertEqual(cur.rowcount, 1)
+        self.assertEqual(cur.lastrowid, 42)
+
 
 if __name__ == "__main__":
     unittest.main()

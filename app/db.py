@@ -90,6 +90,7 @@ class PostgresCursorWrapper:
     def __init__(self, raw_cursor):
         self._cursor = raw_cursor
         self.lastrowid = None
+        self._rowcount = -1
 
     def __enter__(self):
         return self
@@ -101,6 +102,7 @@ class PostgresCursorWrapper:
         clean_sql = sql.strip()
         # No-op SQLite PRAGMAs on PostgreSQL
         if clean_sql.upper().startswith("PRAGMA"):
+            self._rowcount = -1
             return self
 
         translated = translate_query_for_postgres(sql)
@@ -115,9 +117,9 @@ class PostgresCursorWrapper:
             try:
                 self._cursor.execute("SAVEPOINT insert_savepoint")
                 self._cursor.execute(translated_with_ret, params or ())
+                self._rowcount = self._cursor.rowcount
                 row = self._cursor.fetchone()
-                if row:
-                    self.lastrowid = row[0]
+                self.lastrowid = row[0] if row else None
                 self._cursor.execute("RELEASE SAVEPOINT insert_savepoint")
             except Exception:
                 try:
@@ -125,18 +127,22 @@ class PostgresCursorWrapper:
                 except Exception:
                     pass
                 self._cursor.execute(translated, params or ())
+                self._rowcount = self._cursor.rowcount
                 self.lastrowid = None
         else:
             self._cursor.execute(translated, params or ())
+            self._rowcount = self._cursor.rowcount
             self.lastrowid = None
         return self
 
     def executemany(self, sql, seq_of_params):
         clean_sql = sql.strip()
         if clean_sql.upper().startswith("PRAGMA"):
+            self._rowcount = -1
             return self
         translated = translate_query_for_postgres(sql)
         self._cursor.executemany(translated, seq_of_params)
+        self._rowcount = self._cursor.rowcount
         return self
 
     def fetchone(self):
@@ -172,7 +178,7 @@ class PostgresCursorWrapper:
 
     @property
     def rowcount(self):
-        return self._cursor.rowcount
+        return self._rowcount
 
     def close(self):
         return self._cursor.close()
